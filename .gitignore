@@ -1,0 +1,38 @@
+# macOS
+.DS_Store
+
+# Claude session config
+.claude/
+
+# Unity — generasiya olunan qovluqlar (repo-ya getmemelidir)
+VHSStore/[Ll]ibrary/
+VHSStore/[Tt]emp/
+VHSStore/[Oo]bj/
+VHSStore/[Bb]uild/
+VHSStore/[Bb]uilds/
+VHSStore/[Ll]ogs/
+VHSStore/[Uu]serSettings/
+VHSStore/[Mm]emoryCaptures/
+VHSStore/[Rr]ecordings/
+
+# Unity crash reports
+VHSStore/sysinfo.txt
+VHSStore/*.stacktrace
+
+# IDE
+VHSStore/.vs/
+VHSStore/.idea/
+VHSStore/.vscode/
+VHSStore/*.csproj
+VHSStore/*.sln
+VHSStore/*.slnx
+VHSStore/*.user
+VHSStore/*.pidb
+VHSStore/*.booproj
+VHSStore/*.svd
+VHSStore/*.mdb
+VHSStore/*.opendb
+VHSStore/*.VC.db
+
+# Excel muveqqeti fayllari
+~$*.xlsx
