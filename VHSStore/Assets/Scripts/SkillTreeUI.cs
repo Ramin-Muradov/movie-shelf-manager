@@ -106,7 +106,7 @@ public class SkillTreeUI : MonoBehaviour
         Skills.Buy(def);
 
         // Auto-save: skill alinanda da yadda saxlanilir (GDD Saving System)
-        var player = FindFirstObjectByType<PlayerInteraction>();
+        var player = PlayerInteraction.Local;
         if (player != null) SaveSystem.Save(player.transform);
         var hud = FindFirstObjectByType<HUDController>();
         if (hud != null) hud.ShowSaving();

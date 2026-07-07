@@ -1,15 +1,18 @@
 using System.Collections;
 using System.Collections.Generic;
+using Unity.Netcode;
 using UnityEngine;
 
-// Gameplay + M2 sistemleri:
-//  - Ag stroke, slot kolgesi, yashil/qirmizi kaset flash-lari
-//  - XP: duzgun kaset +5, tam duzgun ref +500, janr +1000, magaza +5000
-//  - Skill effektleri: kapasite, reach, Genre Sense [G], Shelf Radar [R],
-//    Eagle Eye, Quick Hands, Tidy Master
-//  - Auto-save: her yerlesdirme/goturme/skill almadan sonra
+// Gameplay + M2 + Co-op sinxron:
+//  - Multiplayer aktiv olanda her emeliyyat (gotur/qoy/at) GameSync vasitesile
+//    HOST-dan tesdiqlenir ve hamida eyni tetbiq olunur (NetApply* metodlari).
+//  - Solo rejimde de eyni yol ishleyir (solo = tek neferlik host).
+//  - XP yalniz emeliyyati eden oyuncuya yazilir; dunya veziyyeti hamida ortaqdir.
 public class PlayerInteraction : MonoBehaviour
 {
+    // Lokal oyuncunun interaction komponenti (multiplayer-de her oyuncunun oz kopyasi var)
+    public static PlayerInteraction Local;
+
     static readonly int ColorID = Shader.PropertyToID("_Color");
     static readonly Color FlashGreen = new(0.15f, 0.95f, 0.25f);
     static readonly Color FlashRed = new(0.95f, 0.10f, 0.08f);
@@ -32,14 +35,19 @@ public class PlayerInteraction : MonoBehaviour
 
     Cassette Current => held.Count > 0 ? held[Mathf.Clamp(heldIndex, 0, held.Count - 1)] : null;
 
+    static bool NetActive =>
+        GameSync.I != null && NetworkManager.Singleton != null && NetworkManager.Singleton.IsListening;
+
     void Start()
     {
-        cam = GetComponentInChildren<Camera>();
+        if (Local == null) Local = this;   // single-player fallback
+        cam = GetComponentInChildren<Camera>(true);
         hud = FindFirstObjectByType<HUDController>();
         var container = GameObject.Find("Cassettes");
         cassetteContainer = container != null ? container.transform : null;
         mpb = new MaterialPropertyBlock();
         targetFov = cam.fieldOfView;
+        hud.SetCarry(0, GameState.Capacity);
 
         throwPhysMat = new PhysicsMaterial("Throw")
         {
@@ -106,12 +114,11 @@ public class PlayerInteraction : MonoBehaviour
             else if (shelf != null && Current != null)
                 HoverShelf(shelf, hit.point);
             else if (shelf != null)
-                ShowShelfInfo(shelf);   // el bosh olanda da refin doluluğu gorunur
+                ShowShelfInfo(shelf);
         }
 
         if (Input.GetKeyDown(KeyCode.F) && Current != null) Throw(Current);
 
-        // Aktiv skill-ler
         if (Input.GetKeyDown(KeyCode.G) && Current != null && GameState.Uses("genre_sense") > 0)
             UseGenreSense();
         if (Input.GetKeyDown(KeyCode.R) && Current != null && GameState.Uses("shelf_radar") > 0)
@@ -133,8 +140,6 @@ public class PlayerInteraction : MonoBehaviour
     {
         outlineBox.SetPositionAndRotation(c.transform.position, c.transform.rotation);
         outlineBox.gameObject.SetActive(true);
-
-        // Eagle Eye: adin yaninda janr da gorunur
         hud.SetTitle(GameState.Has("eagle_eye") ? $"{c.movieName}   [{c.genre}]" : c.movieName);
 
         if (c.IsOnShelf)
@@ -155,7 +160,6 @@ public class PlayerInteraction : MonoBehaviour
 
     void HoverShelf(Shelf shelf, Vector3 hitPoint)
     {
-        // Yalniz refin achiq (on) terefinden yerlesdirmek olar
         var openDir = -shelf.transform.forward;
         if (Vector3.Dot(transform.position - shelf.transform.position, openDir) < 0f) return;
 
@@ -177,7 +181,6 @@ public class PlayerInteraction : MonoBehaviour
         if (Input.GetKeyDown(KeyCode.E)) Place(Current, shelf, slot);
     }
 
-    // El bosh olanda refe baxish: janr + doluluq (+ tam duzgun ise ishare)
     void ShowShelfInfo(Shelf shelf)
     {
         var openDir = -shelf.transform.forward;
@@ -190,15 +193,7 @@ public class PlayerInteraction : MonoBehaviour
         hud.SetTitle(status);
     }
 
-    static int CountFilled(Shelf shelf)
-    {
-        int n = 0;
-        foreach (var s in shelf.GetComponentsInChildren<ShelfSlot>())
-            if (s.occupied) n++;
-        return n;
-    }
-
-    static ShelfSlot FindFreeSlot(Shelf shelf, Vector3 hitPoint)
+    public static ShelfSlot FindFreeSlot(Shelf shelf, Vector3 hitPoint)
     {
         ShelfSlot best = null;
         float bestDist = float.MaxValue;
@@ -211,17 +206,199 @@ public class PlayerInteraction : MonoBehaviour
         return best;
     }
 
-    // ---------- Goturme / qoyma / atma ----------
+    static int CountFilled(Shelf shelf)
+    {
+        int n = 0;
+        foreach (var s in shelf.GetComponentsInChildren<ShelfSlot>())
+            if (s.occupied) n++;
+        return n;
+    }
+
+    static bool ShelfFullCorrect(Shelf shelf)
+    {
+        foreach (var s in shelf.GetComponentsInChildren<ShelfSlot>())
+            if (!s.occupied || s.cassette == null || s.cassette.genre != s.genre)
+                return false;
+        return true;
+    }
+
+    // ---------- Emeliyyatlar: multiplayer-de servere sorgu, solo-da birbasha ----------
 
     void PickUp(Cassette c)
     {
         if (held.Count >= GameState.Capacity) return;
-        AddToHand(c);
+        if (NetActive) GameSync.I.RequestPickupServerRpc(GameSync.I.IdOf(c));
+        else NetApplyPickup(c, true);
     }
 
     void TakeFromShelf(Cassette c)
     {
         if (held.Count >= GameState.Capacity) return;
+        if (NetActive) GameSync.I.RequestTakeServerRpc(GameSync.I.IdOf(c));
+        else { NetApplyTake(c, true); AutoSave(); }
+    }
+
+    void Place(Cassette c, Shelf shelf, ShelfSlot slot)
+    {
+        // Tidy Master: eldeki eyni janrli kasetler de siyahiya dushur
+        var list = new List<Cassette> { c };
+        if (GameState.Has("tidy_master"))
+            foreach (var o in held)
+                if (o != c && o.genre == c.genre) list.Add(o);
+
+        if (NetActive)
+        {
+            var idxs = new int[list.Count];
+            for (int i = 0; i < list.Count; i++) idxs[i] = GameSync.I.IdOf(list[i]);
+            GameSync.I.RequestPlaceServerRpc(idxs, GameSync.I.IdOf(slot));
+        }
+        else
+        {
+            NetApplyPlace(c, slot, true);
+            foreach (var o in list)
+            {
+                if (o == c) continue;
+                var s2 = FindFreeSlot(shelf, slot.transform.position);
+                if (s2 == null) break;
+                NetApplyPlace(o, s2, true);
+            }
+            AutoSave();
+        }
+    }
+
+    void Throw(Cassette c)
+    {
+        var origin = cam.transform.position + cam.transform.forward * 0.45f;
+        var velocity = cam.transform.forward * 3.8f + Vector3.up * 1.6f;
+        if (NetActive) GameSync.I.RequestThrowServerRpc(GameSync.I.IdOf(c), origin, velocity);
+        else NetApplyThrow(c, origin, velocity, true);
+    }
+
+    // ---------- NetApply: serverin tesdiqinden sonra HAMIDA eyni tetbiq olunur ----------
+
+    public void NetApplyPickup(Cassette c, bool mine)
+    {
+        if (c == null) return;
+        if (mine) AddToHand(c);
+        else RemoteHide(c);
+    }
+
+    public void NetApplyTake(Cassette c, bool mine)
+    {
+        if (c == null) return;
+        TakeShared(c);
+        ClearCassetteTint(c);
+        if (mine) AddToHand(c);
+        else RemoteHide(c);
+    }
+
+    public void NetApplyPlace(Cassette c, ShelfSlot slot, bool mine)
+    {
+        if (c == null || slot == null) return;
+        if (mine)
+        {
+            held.Remove(c);
+            heldIndex = Mathf.Clamp(heldIndex, 0, Mathf.Max(0, held.Count - 1));
+            hud.SetCarry(held.Count, GameState.Capacity);
+        }
+        PlaceCore(c, slot, mine);
+    }
+
+    public void NetApplyThrow(Cassette c, Vector3 origin, Vector3 velocity, bool mine)
+    {
+        if (c == null) return;
+        if (mine)
+        {
+            held.Remove(c);
+            heldIndex = Mathf.Clamp(heldIndex, 0, Mathf.Max(0, held.Count - 1));
+            hud.SetCarry(held.Count, GameState.Capacity);
+        }
+
+        c.transform.SetParent(cassetteContainer, true);
+        c.transform.position = origin;
+        c.gameObject.SetActive(true);
+        c.Col.enabled = true;
+        c.Col.sharedMaterial = throwPhysMat;
+
+        var rb = c.gameObject.AddComponent<Rigidbody>();
+        rb.mass = 0.3f;
+        rb.interpolation = RigidbodyInterpolation.Interpolate;
+        rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
+        rb.linearVelocity = velocity;
+        rb.angularVelocity = new Vector3(
+            Random.Range(-9f, 9f), Random.Range(-6f, 6f), Random.Range(-9f, 9f));
+
+        StartCoroutine(SettleThrown(c, rb));
+    }
+
+    public void NetApplySettle(Cassette c, Vector3 pos, Vector3 rotEuler)
+    {
+        if (c == null) return;
+        var rb = c.GetComponent<Rigidbody>();
+        if (rb != null) Destroy(rb);
+        c.transform.SetPositionAndRotation(pos, Quaternion.Euler(rotEuler));
+    }
+
+    public void NetApplyDropAt(Cassette c, Vector3 pos, float rotY)
+    {
+        if (c == null) return;
+        var rb = c.GetComponent<Rigidbody>();
+        if (rb != null) Destroy(rb);
+        c.transform.SetParent(cassetteContainer, true);
+        c.transform.SetPositionAndRotation(pos, Quaternion.Euler(90f, rotY, 0f));
+        c.gameObject.SetActive(true);
+        c.Col.enabled = true;
+    }
+
+    // Gec qoshulanda: bir kasetin veziyyeti snapshot-dan tetbiq olunur
+    public void NetApplySnapshotItem(Cassette c, byte state, ShelfSlot slot, Vector3 pos, Vector3 rotEuler)
+    {
+        if (c == null) return;
+        if (c.placedIn != null)
+        {
+            c.placedIn.occupied = false;
+            c.placedIn.cassette = null;
+            c.placedIn = null;
+        }
+        ClearCassetteTint(c);
+
+        if (state == 1 && slot != null)          // refde
+        {
+            c.transform.SetParent(slot.transform, false);
+            c.transform.localPosition = Vector3.zero;
+            c.transform.localRotation = Quaternion.Euler(0, 90, 0);
+            c.gameObject.SetActive(true);
+            c.Col.enabled = true;
+            c.placedIn = slot;
+            slot.occupied = true;
+            slot.cassette = c;
+            if (slot.genre != c.genre) ApplyWrongTint(c);
+        }
+        else if (state == 2)                     // bashqasinin elinde
+        {
+            RemoteHide(c);
+        }
+        else                                     // yerde
+        {
+            c.transform.SetParent(cassetteContainer, true);
+            c.transform.SetPositionAndRotation(pos, Quaternion.Euler(rotEuler));
+            c.gameObject.SetActive(true);
+            c.Col.enabled = true;
+        }
+    }
+
+    public void NetAutoSaveDeferred() => StartCoroutine(SaveNextFrame());
+
+    IEnumerator SaveNextFrame()
+    {
+        yield return null;   // ClientRpc-ler tetbiq olunsun
+        AutoSave();
+    }
+
+    // ---------- Ortaq nuve ----------
+
+    void TakeShared(Cassette c)
+    {
         var slot = c.placedIn;
         if (slot != null)
         {
@@ -230,13 +407,58 @@ public class PlayerInteraction : MonoBehaviour
             if (slot.genre == c.genre)
             {
                 GameState.correctCount--;
-                GameState.genreCorrect[c.genre]--;
+                if (GameState.genreCorrect.ContainsKey(c.genre)) GameState.genreCorrect[c.genre]--;
             }
         }
         c.placedIn = null;
-        ClearCassetteTint(c);
-        AddToHand(c);
-        AutoSave();
+    }
+
+    // Yerlesdirmenin ozeyi: dunya deyishikliyi HAMIDA, XP yalniz emeliyyati edende
+    void PlaceCore(Cassette c, ShelfSlot slot, bool isActor)
+    {
+        c.transform.SetParent(slot.transform, false);
+        c.transform.localPosition = Vector3.zero;
+        c.transform.localRotation = Quaternion.Euler(0, 90, 0);
+        c.gameObject.SetActive(true);
+        c.Col.enabled = true;
+        var rbOld = c.GetComponent<Rigidbody>();
+        if (rbOld != null) Destroy(rbOld);
+        c.placedIn = slot;
+        slot.occupied = true;
+        slot.cassette = c;
+
+        bool correct = slot.genre == c.genre;
+        if (correct)
+        {
+            GameState.correctCount++;
+            if (GameState.genreCorrect.ContainsKey(c.genre)) GameState.genreCorrect[c.genre]++;
+
+            // +5 bu kaset ucun BIR defe (dunya uzre ortaq bayraq)
+            if (!c.xpAwarded)
+            {
+                c.xpAwarded = true;
+                if (isActor) Award(5, $"Correct: {c.movieName} -> {slot.genre} [{slot.shelfId}]");
+            }
+
+            var shelf = slot.GetComponentInParent<Shelf>();
+            if (shelf != null && ShelfFullCorrect(shelf) && GameState.awardedShelves.Add(shelf.name))
+                { if (isActor) Award(500, $"Shelf filled 10/10: {shelf.name} ({shelf.genre})"); }
+
+            if (GameState.genreCorrect.TryGetValue(c.genre, out var gc)
+                && GameState.genreTotals.TryGetValue(c.genre, out var gt)
+                && gc >= gt && GameState.awardedGenres.Add(c.genre))
+                { if (isActor) Award(1000, $"Genre completed: {c.genre} ({gt} cassettes)"); }
+
+            if (GameState.correctCount >= GameState.totalCassettes && !GameState.storeAwarded)
+            {
+                GameState.storeAwarded = true;
+                if (isActor) Award(5000, "STORE COMPLETED!");
+            }
+        }
+
+        var flash = correct ? FlashGreen : FlashRed;
+        StartCoroutine(FlashRenderers(new List<Renderer>(c.GetComponentsInChildren<Renderer>()),
+            flash, correct ? 0f : 0.5f));
     }
 
     void AddToHand(Cassette c)
@@ -246,88 +468,19 @@ public class PlayerInteraction : MonoBehaviour
 
         held.Add(c);
         heldIndex = held.Count - 1;
+        c.gameObject.SetActive(true);
         c.Col.enabled = false;
         c.transform.SetParent(cam.transform, true);
         hud.SetCarry(held.Count, GameState.Capacity);
     }
 
-    void Place(Cassette c, Shelf shelf, ShelfSlot slot)
+    // Bashqa oyuncunun elindeki kaset bu clientde gizlenir
+    void RemoteHide(Cassette c)
     {
-        held.Remove(c);
-        PlaceSingle(c, slot);
-
-        // Tidy Master: eldeki eyni janrli kasetlerin hamisi bir defede duzulur
-        if (GameState.Has("tidy_master"))
-        {
-            var sameGenre = held.FindAll(o => o.genre == c.genre);
-            foreach (var o in sameGenre)
-            {
-                var s2 = FindFreeSlot(shelf, slot.transform.position);
-                if (s2 == null) break;
-                held.Remove(o);
-                PlaceSingle(o, s2);
-            }
-        }
-
-        heldIndex = Mathf.Clamp(heldIndex, 0, Mathf.Max(0, held.Count - 1));
-        hud.SetCarry(held.Count, GameState.Capacity);
-        AutoSave();
-    }
-
-    // Bir kaseti slota oturdur ve XP zencirini yoxlayir
-    void PlaceSingle(Cassette c, ShelfSlot slot)
-    {
-        c.transform.SetParent(slot.transform, false);
-        c.transform.localPosition = Vector3.zero;
-        c.transform.localRotation = Quaternion.Euler(0, 90, 0);
-        c.gameObject.SetActive(true);
-        c.Col.enabled = true;
-        c.placedIn = slot;
-        slot.occupied = true;
-        slot.cassette = c;
-
-        bool correct = slot.genre == c.genre;
-        if (correct)
-        {
-            GameState.correctCount++;
-            GameState.genreCorrect[c.genre]++;
-
-            // +5: her kaset ucun yalniz BIR defe (goturub-qoyma ferming olmasin)
-            if (!c.xpAwarded)
-            {
-                c.xpAwarded = true;
-                Award(5, $"Correct: {c.movieName} -> {slot.genre} [{slot.shelfId}]");
-            }
-
-            // +500: refin butun 10 slotu duzgun kasetlerle dolanda
-            var shelf = slot.GetComponentInParent<Shelf>();
-            if (shelf != null && ShelfFullCorrect(shelf) && GameState.awardedShelves.Add(shelf.name))
-                Award(500, $"Shelf filled 10/10: {shelf.name} ({shelf.genre})");
-
-            // +1000: janrin butun kasetleri duzgun yerlesdirilende
-            if (GameState.genreCorrect[c.genre] >= GameState.genreTotals[c.genre]
-                && GameState.awardedGenres.Add(c.genre))
-                Award(1000, $"Genre completed: {c.genre} ({GameState.genreTotals[c.genre]} cassettes)");
-
-            // +5000: butun magaza tamamlananda
-            if (GameState.correctCount >= GameState.totalCassettes && !GameState.storeAwarded)
-            {
-                GameState.storeAwarded = true;
-                Award(5000, "STORE COMPLETED!");
-            }
-        }
-
-        var flash = correct ? FlashGreen : FlashRed;
-        StartCoroutine(FlashRenderers(new List<Renderer>(c.GetComponentsInChildren<Renderer>()),
-            flash, correct ? 0f : 0.5f));
-    }
-
-    static bool ShelfFullCorrect(Shelf shelf)
-    {
-        foreach (var s in shelf.GetComponentsInChildren<ShelfSlot>())
-            if (!s.occupied || s.cassette == null || s.cassette.genre != s.genre)
-                return false;
-        return true;
+        var rb = c.GetComponent<Rigidbody>();
+        if (rb != null) Destroy(rb);
+        c.Col.enabled = false;
+        c.gameObject.SetActive(false);
     }
 
     void Award(int amount, string reason)
@@ -339,31 +492,11 @@ public class PlayerInteraction : MonoBehaviour
 
     void AutoSave()
     {
+        // GDD Saving System: multiplayer-de save HOST-da saxlanilir; qonaqlar save etmir
+        var nm = NetworkManager.Singleton;
+        if (nm != null && nm.IsListening && !nm.IsServer) return;
         SaveSystem.Save(transform);
         hud.ShowSaving();
-    }
-
-    void Throw(Cassette c)
-    {
-        held.Remove(c);
-        heldIndex = Mathf.Clamp(heldIndex, 0, Mathf.Max(0, held.Count - 1));
-
-        c.transform.SetParent(cassetteContainer, true);
-        c.transform.position = cam.transform.position + cam.transform.forward * 0.45f;
-        c.gameObject.SetActive(true);
-        c.Col.enabled = true;
-        c.Col.sharedMaterial = throwPhysMat;
-
-        var rb = c.gameObject.AddComponent<Rigidbody>();
-        rb.mass = 0.3f;
-        rb.interpolation = RigidbodyInterpolation.Interpolate;
-        rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
-        rb.linearVelocity = cam.transform.forward * 3.8f + Vector3.up * 1.6f;
-        rb.angularVelocity = new Vector3(
-            Random.Range(-9f, 9f), Random.Range(-6f, 6f), Random.Range(-9f, 9f));
-
-        StartCoroutine(SettleThrown(c, rb));
-        hud.SetCarry(held.Count, GameState.Capacity);
     }
 
     IEnumerator SettleThrown(Cassette c, Rigidbody rb)
@@ -376,11 +509,19 @@ public class PlayerInteraction : MonoBehaviour
             yield return null;
         }
         if (rb != null) Destroy(rb);
+
+        // Host yekun movqeni hamiya duzeldir (fizika her clientde bir az ferqli oturur)
+        if (c != null && NetActive && NetworkManager.Singleton.IsServer && GameSync.I != null)
+            GameSync.I.BroadcastSettle(c, c.transform.position, c.transform.eulerAngles);
+
+        if (NetActive && NetworkManager.Singleton != null && NetworkManager.Singleton.IsServer)
+            AutoSave();
+        else if (!NetActive)
+            AutoSave();
     }
 
     // ---------- Aktiv skill-ler ----------
 
-    // [G] Genre Sense: eldeki kasetle EYNI janrda olan yerdeki kasetler sari parildayir
     void UseGenreSense()
     {
         GameState.skillUses["genre_sense"]--;
@@ -393,7 +534,6 @@ public class PlayerInteraction : MonoBehaviour
         AutoSave();
     }
 
-    // [R] Shelf Radar: eldeki kasetin janrina uygun EN YAXIN bosh slotlu ref isiqlanir
     void UseShelfRadar()
     {
         GameState.skillUses["shelf_radar"]--;
@@ -421,7 +561,7 @@ public class PlayerInteraction : MonoBehaviour
             for (int i = targets.Count - 1; i >= 0; i--)
             {
                 var c = targets[i];
-                if (c == null || c.IsOnShelf || held.Contains(c))
+                if (c == null || c.IsOnShelf || held.Contains(c) || !c.gameObject.activeSelf)
                 {
                     if (c != null) ClearCassetteTint(c);
                     targets.RemoveAt(i);
@@ -521,15 +661,14 @@ public class PlayerInteraction : MonoBehaviour
         hoveredShelf = null;
     }
 
-    void ClearCassetteTint(Cassette c)
+    public void ClearCassetteTint(Cassette c)
     {
-        foreach (var r in c.GetComponentsInChildren<Renderer>()) ClearTint(r);
+        foreach (var r in c.GetComponentsInChildren<Renderer>(true)) ClearTint(r);
     }
 
-    // Save yuklenende sehv yerlesdirilmis kasetlerin qirmizi isharesini berpa edir
     public void ApplyWrongTint(Cassette c)
     {
-        foreach (var r in c.GetComponentsInChildren<Renderer>()) Tint(r, FlashRed, 0.5f);
+        foreach (var r in c.GetComponentsInChildren<Renderer>(true)) Tint(r, FlashRed, 0.5f);
     }
 
     static readonly List<Renderer> tmpRenderers = new();

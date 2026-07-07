@@ -21,7 +21,7 @@ public class FirstPersonController : MonoBehaviour
     void Start()
     {
         controller = GetComponent<CharacterController>();
-        cam = GetComponentInChildren<Camera>();
+        cam = GetComponentInChildren<Camera>(true);
         stamina = maxStamina;
         if (!GameState.uiOpen) LockCursor(true);
     }

@@ -8,7 +8,7 @@ using UnityEngine.UI;
 // '+N XP' popup, sag-yuxari 'saving...' gostericisi.
 public class HUDController : MonoBehaviour
 {
-    Text prompt, title, carry, topLeft, inspect, complete, xpPopup, saving, skillHint;
+    Text prompt, title, carry, topLeft, inspect, complete, xpPopup, saving, skillHint, coopCode;
     Font font;
     Coroutine popupCo, savingCo;
 
@@ -47,6 +47,9 @@ public class HUDController : MonoBehaviour
         saving = MakeText(canvas.transform, "Saving", "", 22, TextAnchor.UpperRight,
             new Vector2(1f, 1f), new Vector2(-24, -18), new Vector2(300, 34));
         saving.color = new Color(1f, 1f, 1f, 0.7f);
+        coopCode = MakeText(canvas.transform, "CoopCode", "", 26, TextAnchor.UpperRight,
+            new Vector2(1f, 1f), new Vector2(-24, -50), new Vector2(500, 36));
+        coopCode.color = new Color(0.5f, 0.9f, 1f);
         inspect = MakeText(canvas.transform, "Inspect", "", 46, TextAnchor.MiddleCenter,
             new Vector2(0.5f, 0.5f), new Vector2(0, 140), new Vector2(1400, 140));
         inspect.color = new Color(1f, 0.95f, 0.75f);
@@ -83,6 +86,7 @@ public class HUDController : MonoBehaviour
     public void SetCarry(int c, int max) => carry.text = $"Cassettes: {c} / {max}";
     public void SetInspect(string s) => inspect.text = s ?? "";
     public void SetSkillHint(string s) => skillHint.text = s ?? "";
+    public void SetCoopCode(string code) => coopCode.text = string.IsNullOrEmpty(code) ? "" : $"CO-OP CODE: {code}";
 
     // '+N XP' popup — yuxari suzulub yox olur
     public void ShowXPPopup(int amount)

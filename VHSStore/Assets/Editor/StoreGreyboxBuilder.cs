@@ -379,6 +379,9 @@ public static class StoreGreyboxBuilder
 
     static void BuildPlayer(Transform root)
     {
+        // Co-op qurulubsa oyuncu prefabdan spawn olunur — scene Player yaradilmir
+        if (Object.FindFirstObjectByType<Unity.Netcode.NetworkManager>() != null) return;
+
         var oldCam = GameObject.Find("Main Camera");
         if (oldCam != null) Object.DestroyImmediate(oldCam);
         var oldPlayer = GameObject.Find("Player");

@@ -55,6 +55,30 @@ public static class UIFactory
         return t;
     }
 
+    public static InputField MakeInput(Transform parent, string placeholder, Vector2 anchor, Vector2 pos, Vector2 size)
+    {
+        var go = new GameObject("Input");
+        go.transform.SetParent(parent, false);
+        var img = go.AddComponent<Image>();
+        img.color = new Color(1f, 1f, 1f, 0.12f);
+        var rt = img.rectTransform;
+        rt.anchorMin = rt.anchorMax = rt.pivot = anchor;
+        rt.anchoredPosition = pos;
+        rt.sizeDelta = size;
+
+        var field = go.AddComponent<InputField>();
+        field.targetGraphic = img;
+        field.characterLimit = 10;
+
+        var text = MakeText(go.transform, "", 30, TextAnchor.MiddleCenter,
+            new Vector2(0.5f, 0.5f), Vector2.zero, size, Color.white);
+        var ph = MakeText(go.transform, placeholder, 30, TextAnchor.MiddleCenter,
+            new Vector2(0.5f, 0.5f), Vector2.zero, size, new Color(1f, 1f, 1f, 0.35f));
+        field.textComponent = text;
+        field.placeholder = ph;
+        return field;
+    }
+
     public static Button MakeButton(Transform parent, string label, Vector2 anchor, Vector2 pos, Vector2 size,
                                     UnityAction onClick, Color bg)
     {
